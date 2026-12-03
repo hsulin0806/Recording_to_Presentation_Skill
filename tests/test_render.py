@@ -1,0 +1,162 @@
+"""Black-box renderer tests. Run directly or with unittest discovery."""
+import copy
+import json
+from html.parser import HTMLParser
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'recording-to-presentation/scripts/render.py'
+TRANSCRIPT = {'title': 'Design review', 'segments': [
+    {'id': 's1', 'start': 0, 'end': 1.25, 'speaker': 'Mina', 'text': 'Try amber.'},
+    {'id': 's2', 'start': 1.25, 'end': 4, 'speaker': '李', 'text': 'Keep the blue cover.'}]}
+REVIEW = {'title': 'Cover selection', 'claims': [
+    {'id': 'c1', 'kind': 'rejected', 'text': 'Amber was ruled out.', 'refs': ['s1', 's2']},
+    {'id': 'c2', 'kind': 'action', 'text': 'Print the blue proof.', 'refs': ['s2'],
+     'owner': '李', 'due': 'Friday'},
+    {'id': 'c3', 'kind': 'context', 'text': 'Not selected for publication.', 'refs': ['s1']}],
+    'summary': ['c2', 'c1'], 'slides': [
+        {'title': 'Next step', 'claims': ['c2'], 'notes': 'Bring the sample.', 'rd': 'Proof stock'},
+        {'title': 'Other options', 'claims': ['c1'], 'notes': '', 'rd': ''}]}
+
+
+class Tags(HTMLParser):
+    def __init__(self, content):
+        super().__init__()
+        self.tags = []
+        self.feed(content)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+    def attrs(self, name):
+        return [attrs for tag, attrs in self.tags if tag == name]
+
+
+class RenderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.out = self.root / 'new bundle'
+        self.t = copy.deepcopy(TRANSCRIPT)
+        self.r = copy.deepcopy(REVIEW)
+
+    def run_cli(self, raw=None):
+        t, r = self.root / 'record.json', self.root / 'review.json'
+        t.write_text(json.dumps(self.t) if raw is None else raw, encoding='utf-8')
+        r.write_text(json.dumps(self.r), encoding='utf-8')
+        return subprocess.run([sys.executable, str(SCRIPT), str(t), str(r), str(self.out)],
+                              cwd=self.root, capture_output=True, timeout=10)
+
+    def generate(self):
+        run = self.run_cli()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return {p.name: p.read_text(encoding='utf-8') for p in self.out.iterdir()}
+
+    def test_review_drives_all_six_documents(self):
+        docs = self.generate()
+        self.assertEqual(set(docs), {f'{stem}.{ext}' for stem in ['slides', 'summary', 'transcript']
+                                     for ext in ['html', 'md']})
+        for ext in ['html', 'md']:
+            summary = docs['summary.' + ext]
+            self.assertLess(summary.index('Print the blue proof'), summary.index('Amber was ruled out'))
+            for stem in ['summary', 'slides']:
+                text = docs[stem + '.' + ext]
+                for word in ['李', 'Friday', 'Print the blue proof', 'Amber was ruled out']:
+                    self.assertIn(word, text)
+                self.assertIn('rejected', text.lower())
+                self.assertNotIn('Not selected for publication', text)
+                self.assertNotIn('Try amber', text)
+            for word in ['Bring the sample', 'Proof stock']:
+                self.assertIn(word, docs['slides.' + ext])
+            self.assertIn('Try amber', docs['transcript.' + ext])
+        targets = {attrs.get('id') for _, attrs in Tags(docs['transcript.html']).tags}
+        for stem in ['summary', 'slides']:
+            hrefs = [a['href'] for a in Tags(docs[stem + '.html']).attrs('a') if 'transcript.html#' in a['href']]
+            self.assertEqual(len(hrefs), 3)
+            self.assertEqual(len(set(hrefs)), 2)
+            for href in hrefs:
+                self.assertIn(href.split('#')[1], targets)
+                self.assertIn(href, docs[stem + '.md'])
+
+    def test_plain_prose_and_all_editorial_kinds_survive_projection(self):
+        kinds = ['decision', 'proposal', 'rejected', 'open', 'action', 'recommendation', 'context']
+        prose = "It's 4:15, not 4:30. Please double-check."
+        ref = 'section /<étape>#1'
+        self.t['segments'][0]['id'] = ref
+        self.r['claims'] = [dict(id=k, kind=k, text=prose, refs=[ref], owner=None, due=None) for k in kinds]
+        self.r.update(summary=kinds, slides=[])
+        docs = self.generate()
+        self.assertEqual(docs['summary.md'].count(prose), len(kinds))
+        for kind in kinds:
+            self.assertIn('**' + kind.title() + ':**', docs['summary.md'])
+        self.assertNotIn('Owner:', docs['summary.md'])
+        links = [a['href'] for a in Tags(docs['summary.html']).attrs('a') if '#' in a['href']]
+        self.assertEqual(len(set(links)), 1)
+        self.assertRegex(links[0], r'^transcript\.html#[\w-]+$')
+        self.assertIn(links[0].split('#')[1], [a['id'] for a in Tags(docs['transcript.html']).attrs('article')])
+
+    def test_existing_destination_is_never_reused(self):
+        self.out.mkdir()
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(list(self.out.iterdir()), [])
+        marker = self.out / 'transcript.md'
+        marker.write_bytes(b'keep')
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(marker.read_bytes(), b'keep')
+        self.assertEqual(list(self.out.iterdir()), [marker])
+
+    def test_rejects_invalid_contract_before_creating_output(self):
+        cases = [ ('t', ['segments', 0, 'speaker'], None), ('t', ['segments', 1, 'id'], 's1'),
+                  ('t', ['segments', 0, 'start'], -1), ('t', ['segments', 0, 'start'], True),
+                  ('t', ['segments', 0, 'end'], float('inf')), ('t', ['segments', 1, 'end'], 0),
+                  ('r', ['claims', 1, 'id'], 'c1'), ('r', ['claims', 1, 'owner'], 123),
+                  ('r', ['claims', 0, 'kind'], 'fact'), ('r', ['claims', 0, 'refs'], ['missing']),
+                  ('r', ['claims', 0, 'refs'], []), ('r', ['summary'], 'c1'), ('r', ['summary'], ['bad']),
+                  ('r', ['slides', 0, 'claims'], ['bad']), ('r', ['slides', 0], {'title': 'missing fields'}),
+                  ('r', ['slides', 0, 'rd'], None), ('r', ['title'], []) ]
+        for doc, path, val in cases:
+            with self.subTest(path=path, value=val):
+                self.t, self.r = copy.deepcopy(TRANSCRIPT), copy.deepcopy(REVIEW)
+                obj = getattr(self, doc)
+                for key in path[:-1]:
+                    obj = obj[key]
+                obj[path[-1]] = val
+                run = self.run_cli()
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(str(path[-1]).encode(), run.stderr)
+                self.assertNotIn(b'Traceback', run.stderr)
+                self.assertFalse(self.out.exists())
+        self.assertNotEqual(self.run_cli(raw='{').returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_untrusted_content_remains_text_and_assets_are_offline(self):
+        sample = 'Literal </script><img src=x>\n# heading ![look](https://example.invalid/x) `code`'
+        self.t['segments'][0]['text'] = self.r['title'] = self.r['claims'][0]['text'] = sample
+        self.r['slides'][0].update(notes=sample, rd=sample, title=sample)
+        docs = self.generate()
+        for name, content in docs.items():
+            if name.endswith('.md'):
+                for raw in ['<img', '\n# heading', '![look](', '</script>']:
+                    self.assertNotIn(raw, content)
+                continue
+            tags = Tags(content)
+            self.assertFalse(tags.attrs('img'))
+            self.assertIn('&lt;img', content)
+            for tag, attrs in tags.tags:
+                self.assertFalse(any(key.startswith('on') for key in attrs))
+                self.assertNotIn('src', attrs)
+                href = attrs.get('href', '')
+                self.assertNotRegex(href, r'^(?:[a-z]+:|//)')
+            self.assertIn('Content-Security-Policy', content)
+        transcript = Tags(docs['transcript.html'])
+        self.assertEqual({'file', 'search'}, {a['type'] for a in transcript.attrs('input')})
+        self.assertTrue(transcript.attrs('audio'))
+        self.assertEqual(len(Tags(docs['slides.html']).attrs('details')), 4)
+
+
+if __name__ == '__main__':
+    unittest.main()

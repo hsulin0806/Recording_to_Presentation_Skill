@@ -1,0 +1,1 @@
+{"title":"合成示例｜週五上線提案已否決","claims":[{"id":"c1","kind":"rejected","text":"週五上線的提案已否決。","refs":["s1","s2"]},{"id":"c2","kind":"open","text":"負責人與新期限尚未決定。","refs":["s2"],"owner":null,"due":null}],"summary":["c1","c2"],"slides":[{"title":"週五上線提案已否決","claims":["c1","c2"],"notes":"提案不等於承諾；本次沒有訂出替代日期。","rd":"沒有明確負責人或新期限，不能作為已排程的任務。"}]}
