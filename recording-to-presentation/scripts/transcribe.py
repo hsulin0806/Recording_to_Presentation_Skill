@@ -3,7 +3,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import NamedTemporaryFile
+from time import perf_counter
+
+
+RATE = 16000
+PROBE_SAMPLES = 3 * RATE
+PROBE_OK = 'cuda-probe-ok'
 
 
 def align(segments, turns, duration):
@@ -47,16 +55,90 @@ def align(segments, turns, duration):
     return out
 
 
+def load_asr(model_path, threads, device):
+    from faster_whisper import WhisperModel
+    return WhisperModel(str(model_path.resolve()), device=device,
+                        compute_type='float16' if device == 'cuda' else 'int8',
+                        cpu_threads=threads, local_files_only=True)
+
+
+def check_backend(asr, expected):
+    if asr.model.device != expected:
+        raise RuntimeError(f'expected ASR device {expected}, got {asr.model.device}')
+
+
+def exercise_probe(asr, clip, language):
+    check_backend(asr, 'cuda')
+    segments, _ = asr.transcribe(clip, language=language, word_timestamps=True,
+                                 vad_filter=False, condition_on_previous_text=False)
+    # Do not short-circuit: a later generator step can raise a CUDA error.
+    if not sum(1 for seg in segments if seg.text.strip()):
+        raise RuntimeError('voiced probe produced no text segments')
+
+
+def probe_worker(model, threads, language):
+    import numpy as np
+    data = sys.stdin.buffer.read(PROBE_SAMPLES * 4 + 1)
+    if not 0 < len(data) <= PROBE_SAMPLES * 4:
+        raise ValueError('invalid probe size')
+    exercise_probe(load_asr(Path(model), int(threads), 'cuda'),
+                   np.frombuffer(data, dtype=np.float32), language or None)
+    print(PROBE_OK, flush=True)
+
+
+def select_device(args, samples, turns):
+    if args.device == 'cpu':
+        return 'cpu', 'CPU requested or default'
+    # The longest acoustic turn is evidence of speech, unlike the file prefix.
+    a, b, _ = max(turns, key=lambda t: t[1] - t[0], default=(0, 0, None))
+    start, stop = max(0, int(a * RATE)), min(len(samples), int(b * RATE))
+    length = min(PROBE_SAMPLES, stop - start)
+    if length <= 0:
+        return 'cpu', 'no voiced interval for CUDA probe'
+    start += (stop - start - length) // 2
+    cmd = [sys.executable, '-B', str(Path(__file__).resolve()), '--_cuda-probe',
+           str(args.asr_model.resolve()), str(args.threads), args.language or '']
+    try:
+        probe = subprocess.run(cmd, input=samples[start:start + length].tobytes(),
+                               capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return 'cpu', 'CUDA probe timed out (90s)'
+    except OSError as exc:
+        return 'cpu', f'could not run CUDA probe: {exc}'
+    if probe.returncode or probe.stdout.strip() != PROBE_OK.encode():
+        lines = probe.stderr.decode(errors='replace').splitlines()
+        detail = lines[-1][:300] if lines else 'no completion marker'
+        return 'cpu', f'CUDA probe failed (exit {probe.returncode}): {detail}'
+    return 'cuda', 'voiced CUDA probe completed'
+
+
+def transcribe_segments(args, samples, turns):
+    device, reason = select_device(args, samples, turns)
+    asr = load_asr(args.asr_model, args.threads, device)
+    check_backend(asr, device)
+    print(f'ASR requested={args.device} selected={device} compute_type={asr.model.compute_type} '
+          f'diarization=cpu reason={reason}', file=sys.stderr, flush=True)
+    start = perf_counter()
+    segments, _ = asr.transcribe(samples, language=args.language, word_timestamps=True,
+                                 vad_filter=True, condition_on_previous_text=False)
+    result = align(segments, turns, len(samples) / RATE)
+    count = len(result)
+    status = 'completed' if count else 'no_speech'
+    print(f'ASR {status} backend={device} status={status} segments={count} audio_s={len(samples) / RATE:.3f} '
+          f'asr_s={perf_counter() - start:.3f}', file=sys.stderr, flush=True)
+    return result
+
+
 def transcribe(args):
     import sherpa_onnx as so
-    from faster_whisper import WhisperModel
     from faster_whisper.audio import decode_audio
 
     config = so.OfflineSpeakerDiarizationConfig(
         segmentation=so.OfflineSpeakerSegmentationModelConfig(
             pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(args.segmentation)),
-            num_threads=args.threads),
-        embedding=so.SpeakerEmbeddingExtractorConfig(model=str(args.embedding), num_threads=args.threads),
+            num_threads=args.threads, provider='cpu'),
+        embedding=so.SpeakerEmbeddingExtractorConfig(model=str(args.embedding), num_threads=args.threads,
+                                                     provider='cpu'),
         clustering=so.FastClusteringConfig(num_clusters=-1, threshold=args.cluster_threshold))
     if not config.validate():
         raise ValueError('invalid local diarization model configuration')
@@ -69,11 +151,7 @@ def transcribe(args):
         raise ValueError('input contains no audio samples')
     turns = [(t.start, t.end, t.speaker) for t in diarizer.process(samples).sort_by_start_time()]
     del diarizer
-    asr = WhisperModel(str(args.asr_model.resolve()), device='cpu', compute_type='int8',
-                       cpu_threads=args.threads, local_files_only=True)
-    segments, _ = asr.transcribe(samples, language=args.language, word_timestamps=True,
-                                 vad_filter=True, condition_on_previous_text=False)
-    return dict(title=args.title or args.audio.stem, segments=align(segments, turns, len(samples) / 16000))
+    return dict(title=args.title or args.audio.stem, segments=transcribe_segments(args, samples, turns))
 
 
 def main():
@@ -86,6 +164,8 @@ def main():
     p.add_argument('--language', help='language code (default: model detection)')
     p.add_argument('--title', help='default: input filename without extension')
     p.add_argument('--threads', type=int, default=4)
+    p.add_argument('--device', choices=('auto', 'cpu', 'cuda'), default='cpu',
+                   help='ASR only (default: cpu); auto and cuda probe CUDA then fall back to CPU on short-probe failure')
     p.add_argument('--cluster-threshold', type=float, default=0.5, help='speaker clustering distance, default 0.5')
     args = p.parse_args()
     if args.threads < 1 or not 0 < args.cluster_threshold <= 2:
@@ -119,4 +199,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['--_cuda-probe']:
+        probe_worker(*sys.argv[2:])
+    else:
+        main()

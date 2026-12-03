@@ -4,7 +4,7 @@
 
 ## 給使用者
 
-安裝後將錄音交給 Agent，說「請做會議摘要和逐頁簡報」。預設一場會議一個輸出資料夾，內有六個檔案。將整個資料夾一起複製，跨頁時間戳連結才會有效。
+安裝後，附上錄音並說 **「幫我處理這錄音檔」** 即可開始互動，不必輸入 Skill 名稱。Agent 先確認來源、處理位置、輸出及裝置偏好。可補充「只看主管要決定的事」或「這次只用 CPU」；確認後單獨回覆 `執行` 才開始。自動模式只嘗試本機已配置的 GPU，不會為了加速自動上傳音檔或安裝驅動。見[互動範例](recording-to-presentation/references/interactive.md)。預設一場會議一個輸出資料夾，內有六個檔案。完整交付時，請一起複製六檔以保留跨頁連結。若指定「只要摘要」，只會收到 `summary.md` 和 `summary.html`；兩檔保留可讀時間戳，不連結或內嵌逐字稿、投影片，聊天也只顯示摘要。
 
 | 檔案 | 用法 |
 |---|---|
@@ -13,6 +13,13 @@
 | `transcript.html` / `.md` | 分說話者起訖時間及全文。在網頁自行選取本機原音後可點時間戳播放；不附音檔也可閱讀。 |
 
 三份 HTML 直接以瀏覽器開啟，不需放上網站。若已看過特定版本，可另外要求「只把此版簡報匯出為 PowerPoint」或「只把摘要匯出為 Word」。這是後續、獨立的 Agent 操作，閱讀或渲染網頁不會建立 Office 檔。若執行 Office 匯出需另備相容工具。
+
+## v1.1.0 實測範圍
+
+- **Intel／RTX A5000：** 已驗證短檔與約 30 分鐘長檔的 CPU、CUDA 轉錄。
+- **Jetson Orin Nano Super：** 已驗證短檔 CPU 轉錄與六檔輸出。現有套件無 CUDA 支援，實測回退 CPU；長檔因當時記憶體不足以符合測試安全門檻而未啟動。
+
+詳見[測試條件、數據與限制](recording-to-presentation/references/linux-validation.md)。
 
 ## Installation / 使用於其他 Agent
 
@@ -25,6 +32,8 @@
 cd recording-to-presentation
 python scripts/render.py templates/transcript.json templates/review.json ../demo-bundle
 ```
+
+只需單一項目時，在指令末尾加上 `--only summary`、`--only slides` 或 `--only transcript`，並指定尚不存在的輸出資料夾。
 
 開啟 `../demo-bundle/summary.html`。範例重點是「提案已否決、無負責人及期限」，不是決議上線。範例逐字稿只是格式示例，並非某場真實會議紀錄。
 

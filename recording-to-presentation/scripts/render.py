@@ -120,12 +120,12 @@ def signature(text):
     return base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
 
 
-def page(view, title, body, css, js=''):
+def page(view, title, body, css, js, views):
     policy = ("default-src 'none'; base-uri 'none'; form-action 'none'; media-src blob:; "
               f"style-src 'sha256-{signature(css)}'; " +
               (f"script-src 'sha256-{signature(js)}'" if js else "script-src 'none'"))
     nav = ' '.join(f'<a href="{v}.html"' + (' aria-current="page"' if v == view else '') +
-                   f'>{v.title()}</a>' for v in VIEWS)
+                   f'>{v.title()}</a>' for v in views)
     code = f'<script>{js}</script>' if js else ''
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{policy}">
@@ -154,15 +154,20 @@ def transcript_pages(segments):
     return controls + ''.join(rows), '\n\n'.join(lines)
 
 
-def claim_pair(claim, segments):
+def claim_pair(claim, segments, link_transcript):
     kind, text = claim['kind'].title(), claim['text']
     meta = [(k.title(), claim[k]) for k in ('owner', 'due') if claim.get(k) is not None]
     links, md_links = [], []
     for ref in claim['refs']:
+        time = stamp(segments[ref]['start'])
+        if not link_transcript:
+            links.append(time)
+            md_links.append(time)
+            continue
         url = 'transcript.html#' + fragment(ref)
-        label = f"{ref} · {stamp(segments[ref]['start'])}"
+        label = f"{ref} · {time}"
         links.append(f'<a href="{url}">{escape(label)}</a>')
-        md_links.append(f'[{md(ref)} · {stamp(segments[ref]["start"])}]({url})')
+        md_links.append(f'[{md(ref)} · {time}]({url})')
     metadata = ''.join(f'<span><b>{k}:</b> {escape(v)}</span>' for k, v in meta)
     html = (f'<article class="claim"><small class="kind">{kind}</small><p class="prose">{escape(text)}</p>'
             f'<div class="meta">{metadata}</div><div class="sources">Sources: {" · ".join(links)}</div></article>')
@@ -170,17 +175,9 @@ def claim_pair(claim, segments):
     return html, f'- **{kind}:** {md(text)}{extras}  \n  Sources: ' + ', '.join(md_links)
 
 
-def documents(t, r):
-    segments, claims = validate(t, r)
-    pairs = {key: claim_pair(claim, segments) for key, claim in claims.items()}
-
-    def selection(keys):
-        return (''.join(pairs[k][0] for k in keys), '\n\n'.join(pairs[k][1] for k in keys))
-
-    transcript = transcript_pages(segments)
-    summary = selection(r['summary']) if r['summary'] else ('<p>No summary claims selected.</p>', 'No summary claims selected.')
+def slide_pages(slides, selection):
     cards, outline = [], []
-    for i, slide in enumerate(r['slides'], 1):
+    for i, slide in enumerate(slides, 1):
         items, bullets = selection(slide['claims'])
         title = slide['title']
         panels = ''.join(f'<details><summary>{label}</summary><p class="prose">{escape(slide[k])}</p></details>'
@@ -191,20 +188,39 @@ def documents(t, r):
     bar = '''<div id="deck-tools" class="bar" hidden><button id="prev" aria-label="Previous slide">← Previous</button>
 <span id="counter" role="status"></span><button id="next" aria-label="Next slide">Next →</button>
 <button id="full">Fullscreen</button></div>'''
-    deck = (bar + ''.join(cards), '\n\n---\n\n'.join(outline)) if cards else ('<p>No slides selected.</p>', 'No slides selected.')
+    return (bar + ''.join(cards), '\n\n---\n\n'.join(outline)) if cards else ('<p>No slides selected.</p>', 'No slides selected.')
+
+
+def documents(t, r, only=None):
+    segments, claims = validate(t, r)
+    views = VIEWS if only is None else (only,)
+
+    def selection(keys):
+        pairs = [claim_pair(claims[k], segments, 'transcript' in views) for k in keys]
+        return ''.join(html for html, _ in pairs), '\n\n'.join(md for _, md in pairs)
+
     css = (ASSETS / 'folio.css').read_text(encoding='utf-8')
     output = {}
-    for view, (html, markdown) in zip(VIEWS, (transcript, summary, deck)):
+    for view in views:
+        if view == 'transcript':
+            html, markdown = transcript_pages(segments)
+        elif view == 'summary':
+            html, markdown = (selection(r['summary']) if r['summary'] else
+                              ('<p>No summary claims selected.</p>', 'No summary claims selected.'))
+        elif view == 'slides':
+            html, markdown = slide_pages(r['slides'], selection)
+        else:
+            raise ValueError(f'unknown view: {view!r}')
         js = (ASSETS / (view + '.js')).read_text(encoding='utf-8') if view != 'summary' else ''
         title = (t if view == 'transcript' else r)['title']
         output[view + '.md'] = f'# {md(title)} — {view.title()}\n\n{markdown}\n'
-        output[view + '.html'] = page(view, title, html, css, js)
+        output[view + '.html'] = page(view, title, html, css, js, views)
     return output
 
 
-def render(transcript, review, destination):
+def render(transcript, review, destination, only=None):
     # Encode before touching the output directory (including Unicode errors).
-    files = {k: v.encode('utf-8') for k, v in documents(read_doc(transcript), read_doc(review)).items()}
+    files = {k: v.encode('utf-8') for k, v in documents(read_doc(transcript), read_doc(review), only).items()}
     destination.mkdir(parents=True, exist_ok=False)
     created = []
     try:
@@ -225,9 +241,11 @@ def main():
     parser.add_argument('transcript', type=Path, metavar='TRANSCRIPT.json')
     parser.add_argument('review', type=Path, metavar='REVIEW.json')
     parser.add_argument('destination', type=Path, metavar='NEW_OUTPUT_DIR')
+    parser.add_argument('--only', choices=('summary', 'slides', 'transcript'),
+                        help='write just this HTML and Markdown pair (default: all six files)')
     args = parser.parse_args()
     try:
-        render(args.transcript, args.review, args.destination)
+        render(args.transcript, args.review, args.destination, args.only)
     except (ValueError, OverflowError, OSError) as exc:
         parser.exit(1, f'render: {exc}\n')
 

@@ -44,17 +44,67 @@ class RenderTests(unittest.TestCase):
         self.t = copy.deepcopy(TRANSCRIPT)
         self.r = copy.deepcopy(REVIEW)
 
-    def run_cli(self, raw=None):
+    def run_cli(self, *options, raw=None):
         t, r = self.root / 'record.json', self.root / 'review.json'
         t.write_text(json.dumps(self.t) if raw is None else raw, encoding='utf-8')
         r.write_text(json.dumps(self.r), encoding='utf-8')
-        return subprocess.run([sys.executable, str(SCRIPT), str(t), str(r), str(self.out)],
+        return subprocess.run([sys.executable, str(SCRIPT), str(t), str(r), str(self.out), *options],
                               cwd=self.root, capture_output=True, timeout=10)
 
-    def generate(self):
-        run = self.run_cli()
+    def generate(self, *options):
+        run = self.run_cli(*options)
         self.assertEqual(run.returncode, 0, run.stderr)
         return {p.name: p.read_text(encoding='utf-8') for p in self.out.iterdir()}
+
+    def test_only_summary_discloses_selected_claims_and_plain_timestamps(self):
+        self.r['slides'][0]['claims'].append('c3')  # slide-only claim
+        docs = self.generate('--only', 'summary')
+        self.assertEqual(set(docs), {'summary.md', 'summary.html'})
+        for name, text in docs.items():
+            for visible in ('Print the blue proof', 'Rejected', 'Friday', '00:00', '00:01.25'):
+                self.assertIn(visible, text, name)
+            for private in ('Try amber', 'Mina', 'Design review', 'Next step', 'Bring the sample',
+                            'Proof stock', 'Not selected for publication', 'transcript.html', 'slides.html'):
+                self.assertNotIn(private, text, name)
+        self.assertFalse(Tags(docs['summary.html']).attrs('script'))
+        self.assertNotIn('](', docs['summary.md'])
+
+        # Changing excluded inputs must not change even hidden or encoded output.
+        self.t['segments'][0].update(text='Different words', speaker='Another speaker')
+        self.r['claims'][2]['text'] = 'Different excluded claim'
+        self.r['slides'] = []
+        self.out = self.root / 'second summary'
+        self.assertEqual(docs, self.generate('--only', 'summary'))
+
+    def test_only_slides_or_transcript_is_standalone(self):
+        for view in ('slides', 'transcript'):
+            with self.subTest(view=view):
+                self.out = self.root / view
+                docs = self.generate('--only', view)
+                self.assertEqual(set(docs), {view + '.html', view + '.md'})
+                for text in docs.values():
+                    self.assertNotIn('summary.html', text)
+                    self.assertIn('00:01.25', text)
+                    if view == 'slides':
+                        self.assertIn('Bring the sample', text)
+                        self.assertNotIn('Try amber', text)
+                        self.assertNotIn('transcript.html', text)
+                    else:
+                        self.assertIn('Try amber', text)
+                        self.assertNotIn('Print the blue proof', text)
+                        self.assertNotIn('slides.html', text)
+
+    def test_invalid_scope_does_not_create_destination(self):
+        self.assertNotEqual(self.run_cli('--only', 'other').returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_scoped_render_refuses_existing_destination(self):
+        self.out.mkdir()
+        marker = self.out / 'summary.md'
+        marker.write_bytes(b'approved')
+        self.assertNotEqual(self.run_cli('--only', 'summary').returncode, 0)
+        self.assertEqual(list(self.out.iterdir()), [marker])
+        self.assertEqual(marker.read_bytes(), b'approved')
 
     def test_review_drives_all_six_documents(self):
         docs = self.generate()
