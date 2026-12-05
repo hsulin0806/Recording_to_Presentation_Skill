@@ -13,7 +13,7 @@
       row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
       if (!row.hidden) count++;
     }
-    $('matches').textContent = count ? `${count} of ${rows.length} segments` : 'No matching segments.';
+    $('matches').textContent = count ? `顯示 ${count} / ${rows.length} 段` : '沒有符合的片段。';
   }
   search.addEventListener('input', filter);
   filter();
@@ -21,28 +21,35 @@
   function seek(start, play) {
     pending = start;
     if (!url) {
-      status.textContent = 'Choose the local recording to hear this segment.';
+      status.textContent = '請選取本機錄音，以聆聽這個片段。';
       return;
     }
     if (audio.readyState < 1) return;
     if (Number.isFinite(audio.duration) && start >= audio.duration) {
-      status.textContent = 'This timestamp is outside the selected recording.';
+      status.textContent = '此時間戳超出所選錄音長度。';
       return;
     }
     audio.currentTime = start;
-    status.textContent = play ? 'Playing from the selected timestamp.' : 'Ready at the selected timestamp.';
-    if (play) audio.play().catch(() => { status.textContent = 'Press Play on the audio controls to listen.'; });
+    status.textContent = play ? '正從所選時間戳播放。' : '已定位至所選時間戳。';
+    if (play) audio.play().catch(() => { status.textContent = '請按音訊控制列的播放鍵。'; });
   }
   function followFragment() {
     const target = document.getElementById(location.hash.slice(1));
-    if (!target || !target.classList.contains('segment')) return;
-    if (target.hidden) { search.value = ''; filter(); }
+    if (!target) return;
+    const segment = target.classList.contains('segment');
+    if (segment) { search.value = ''; filter(); }
+    for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor.tagName === 'DETAILS') ancestor.open = true;
+    }
     target.scrollIntoView({block: 'nearest'});
-    seek(Number(target.querySelector('.seek').dataset.start), false);
+    target.focus({preventScroll: true});
+    if (segment) seek(Number(target.querySelector('.seek').dataset.start), false);
   }
   window.addEventListener('hashchange', followFragment);
   followFragment();
   document.addEventListener('click', event => {
+    const link = event.target.closest('a[href^="#"]');
+    if (link && link.hash === location.hash) followFragment();
     const button = event.target.closest('button.seek');
     if (button) seek(Number(button.dataset.start), true);
   });
@@ -52,12 +59,12 @@
     audio.pause();
     if (url) URL.revokeObjectURL(url);
     url = URL.createObjectURL(file);
-    status.textContent = 'Opening local recording…';
+    status.textContent = '正在開啟本機錄音…';
     audio.src = url;
   });
   audio.addEventListener('loadedmetadata', () => {
     if (pending !== null) seek(pending, false);
-    else status.textContent = 'Recording ready. Select a timestamp to listen.';
+    else status.textContent = '錄音已就緒，請選取時間戳以聆聽。';
   });
-  audio.addEventListener('error', () => { status.textContent = 'This recording could not be played. Choose a supported audio file.'; });
+  audio.addEventListener('error', () => { status.textContent = '無法播放此錄音，請選取支援的音訊檔。'; });
 })();

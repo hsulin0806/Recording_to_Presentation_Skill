@@ -1,6 +1,6 @@
 # Local audio → timestamped transcript
 
-Run `scripts/transcribe.py` with a local audio file and three explicit model paths. Inference is CPU-only, reads no ground truth, sends nothing to a service, and requires neither an account nor a microphone. Provision packages and weights separately before going offline. Keep the runtime, weights, inputs and generated JSON outside the skill repository.
+Run `scripts/transcribe.py` with a local audio file and three explicit model paths. ASR defaults to CPU and also supports CUDA preference with CPU fallback as described in devices.md; diarization remains CPU-only. Inference reads no ground truth, sends nothing to a service, and requires neither an account nor a microphone. Provision packages and weights separately before going offline. Keep the runtime, weights, inputs and generated JSON outside the skill repository.
 
 ## Run with the staged runtime
 

@@ -26,7 +26,7 @@ class Acceptance(unittest.TestCase):
         self.assertEqual([v['kind'] for v in review['claims']], ['rejected','open'])
         self.assertIsNone(review['claims'][1]['owner']); self.assertIsNone(review['claims'][1]['due'])
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)/'結果'; subprocess.run([sys.executable,str(SKILL/'scripts/render.py'),str(t),str(r),str(out)],check=True)
+            out = Path(tmp)/'結果'; subprocess.run([sys.executable,str(SKILL/'scripts/render.py'),str(t),str(r),str(out),'--layout','split'],check=True)
             self.assertEqual({p.name for p in out.iterdir()},{base+'.'+ext for base in ('summary','slides','transcript') for ext in ('md','html')})
             views={}
             for page in ('transcript','slides','summary'):
