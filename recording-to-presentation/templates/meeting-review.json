@@ -1,0 +1,16 @@
+{
+ "title":"整理標題｜虛構示例：保留館藏清單，先查編號重複情形",
+ "claims":[
+  {"id":"place","kind":"context","text":"紙鳶室","refs":["s1"]},
+  {"id":"problem","kind":"context","text":"兩批書的編號重複，清單無法對照。","refs":["s1"]},
+  {"id":"keep","kind":"decision","text":"保留舊清單。","refs":["s3"]},
+  {"id":"change","kind":"proposal","text":"改用新編號是會中提案，尚未採納。","refs":["s2"]},
+  {"id":"impact","kind":"open","text":"改號會影響哪些資料，仍待查明。","refs":["s2"]},
+  {"id":"compare","kind":"action","text":"整理一份重號對照表。","owner":null,"due":null,"refs":["s3"]}
+ ],
+ "summary":["keep","change","compare"],"slides":[],
+ "reading":{"genre":"meeting","audience":"未參與的館員（完全虛構）",
+ "minutes":{"header":{"地點":{"claim":"place"},"出席":{"user":"虛構館員甲、乙"}},"decisions":["keep"],"proposals":["change"],"open":["impact"],"actions":["compare"],"next":[]},
+ "overview":[{"text":"本次討論的是兩批館藏的重號問題。會中決定保留舊清單並整理對照表，但還沒決定要不要改用新編號。","claims":["problem","keep","change","compare"]}],
+ "sections":[{"id":"catalog","title":"為什麼先整理對照表？","paragraphs":[{"text":"同一個編號出現在兩批書裡，館員沒辦法直接對上清單。改號是一種做法，但影響範圍還不清楚；目前確認要做的是列出重號，不是替整批書換號。","claims":["problem","impact","change","compare"]}]}]}
+}

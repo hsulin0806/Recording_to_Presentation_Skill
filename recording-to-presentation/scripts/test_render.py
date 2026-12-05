@@ -86,6 +86,31 @@ class HTML(HTMLParser):
 
 
 class RendererTests(unittest.TestCase):
+    def test_curated_correction_gap_fallback_and_scope(self):
+        t, r = fixture()
+        t['segments'].append(dict(id='g', start=2, end=4, speaker='系統註記（非發言）', text='虛構缺口，不是發言。'))
+        c = r['claims'][0]
+        c['refs'] = ['s1','s2','g']
+        before = render.documents(t,r)['review.html']
+        scoped = {view:render.documents(t,r,only=view) for view in ('summary','slides','reading','transcript')}
+        split = render.documents(t,r,layout='split')
+        c['excerpts'] = [dict(role=k, refs=[v]) for k,v in [('earlier','s1'),('clarification','s2'),('gap','g')]]
+        html = render.documents(t,r)['review.html']
+        self.assertNotIn('class="key-excerpt"', before)
+        self.assertIn('後段澄清</b> · <a href="#s2">00:01–00:02',html)
+        self.assertIn('辨識缺口</b> · <a href="#segment-Zw">00:02–00:04',html)
+        self.assertIn('系統註記，非發言</small>',html)
+        self.assertEqual(scoped,{v:render.documents(t,r,only=v) for v in scoped})
+        self.assertEqual(split,render.documents(t,r,layout='split'))
+        c['excerpts'] = [dict(role='gap',refs=['g'])]
+        self.assertIn('其他引用：<a href="#s1">00:00–00:02</a>',render.documents(t,r)['review.html'])
+        for bad in ([dict(role='key',refs=['g'])], [dict(role='gap',refs=['s1'])],
+                    [dict(role='key',refs=['s1','g'])], [dict(role='key',refs=['missing'])],
+                    [dict(role='key',refs=['s2']),dict(role='earlier',refs=['s1'])],
+                    [dict(role='key',refs=['s1'],text='虛構自填引述')]):
+            c['excerpts'] = bad
+            with self.assertRaises(ValueError): render.documents(t,r)
+
     def setUp(self):
         self.t, self.r = fixture()
         self.temp = tempfile.TemporaryDirectory(prefix='render-test-', dir=SCRATCH)
@@ -151,6 +176,77 @@ class RendererTests(unittest.TestCase):
                 self.assertNotIn('行動項目', body)
                 self.assertNotIn('負責人:', body)
                 self.assertNotIn('期限:', body)
+
+    def meeting_fixture(self):
+        base = Path(render.__file__).resolve().parents[1] / 'templates'
+        return tuple(render.read_doc(base / ('meeting-' + name + '.json')) for name in ('transcript', 'review'))
+
+    def test_minutes_preserve_order_sources_and_status(self):
+        t, r = self.meeting_fixture()
+        docs = render.documents(t, r, only='reading')
+        for ext in ('md', 'html'):
+            text = docs['reading.' + ext]
+            headings = ['會議結果', '會議基本資料', '為什麼先整理對照表？', '決議事項', '會中建議', '待確認事項', '行動項目']
+            positions = [text.index(f'<h3>{h}</h3>' if ext == 'html' else f'## {h}\n') for h in headings]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn('使用者提供，非錄音依據', text)
+            self.assertNotIn('未提供或未確認：', text)
+            self.assertNotIn('缺席', text)
+            self.assertNotIn('週五上午', text)
+            self.assertNotIn('改用新編號', text[positions[3]:positions[4]])
+            self.assertIn('未指定', text[positions[6]:])
+            self.assertIn('未訂', text[positions[6]:])
+            self.assertEqual(text.count('錄音未確認：下次會議安排。'), 1)
+        self.assertNotIn('虛構館員', ''.join(render.documents(t, r, only='summary').values()))
+        r['reading']['minutes']['header'] = {}
+        self.assertNotIn('<h3>會議基本資料', render.documents(t, r)['review.html'])
+        del r['reading']['minutes']
+        self.assertNotIn('<h3>會議基本資料', render.documents(t, r)['review.html'])
+
+    def test_deck_title_and_optional_notes(self):
+        t, r = fixture()
+        for extra in ({}, {'deck_title': '  '}):
+            page = render.documents(t, dict(r, **extra))['review.html']
+            self.assertIn('href="#slides">簡報</a>', page)
+            self.assertIn('<h2>簡報</h2>', page)
+        r['deck_title'] = '<回顧> & 限制'
+        r['slides'][0].update(notes=' ', rd='')
+        h = render.documents(t, r)['review.html']
+        self.assertIn('href="#slides">&lt;回顧&gt; &amp; 限制</a>', h)
+        self.assertIn('<h2>&lt;回顧&gt; &amp; 限制</h2>', h)
+        self.assertEqual(h.count('<summary>講者備註</summary>'), 1)
+        self.assertEqual(h.count('<summary>研發備註</summary>'), 1)
+        scoped = render.documents(t, r, only='slides')
+        self.assertEqual(scoped['slides.md'].count('**講者備註：**'), 1)
+        self.assertNotIn('回顧', render.documents(t, r, only='transcript')['transcript.html'])
+        self.assertNotIn('<回顧>', scoped['slides.html'])
+        r['deck_title'] = []
+        with self.assertRaises(ValueError): render.documents(t, r)
+
+    def test_minutes_results_first_and_no_duplicate_summary(self):
+        t, r = self.meeting_fixture()
+        html = render.documents(t, r)['review.html']
+        self.assertIn('<h2>會議結果</h2><div class="reading-paragraph">', html)
+        self.assertIn('<p class="eyebrow">整理標題</p>', html)
+        self.assertNotIn('href="#summary"', html)
+        self.assertIn('保留舊清單', render.documents(t, r, only='summary')['summary.html'])
+        r['summary'].append('impact')
+        html = render.documents(t, r)['review.html']
+        section = html.split('id="summary"', 1)[1].split('</section>', 1)[0]
+        self.assertIn('重點與依據', section)
+        self.assertIn('仍待查明', section)
+        self.assertNotIn('保留舊清單', section)
+
+    def test_minutes_reject_incompatible_claims_and_provenance(self):
+        t, r = self.meeting_fixture()
+        for group in ('decisions', 'actions', 'next'):
+            bad = copy.deepcopy(r); bad['reading']['minutes'][group] = ['change']
+            with self.assertRaisesRegex(ValueError, group): render.documents(t, bad)
+        for entry in ({'user': ''}, {'claim': 'missing'}, {'claim': 'change'}, {'user':'A','claim':'place'}):
+            bad = copy.deepcopy(r); bad['reading']['minutes']['header']['出席'] = entry
+            with self.assertRaises(ValueError): render.documents(t, bad)
+        r['reading']['genre'] = 'interview'
+        with self.assertRaisesRegex(ValueError, 'minutes'): render.documents(t, r)
 
     def test_reading_is_not_semantically_certified_or_rewritten(self):
         paragraph = self.r['reading']['overview'][0]
@@ -463,6 +559,8 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(self.js('return document.body.textContent.includes(arguments[0])', self.r['reading']['overview'][0]['text']))
 
     def test_search_deeplink_opens_ancestors_and_focuses_target(self):
+        self.assertTrue(self.js('return [...document.querySelectorAll(".sources")].every(e => e.closest("details:not([open])"))'))
+        self.assertFalse(self.js('return !!document.querySelector("details.evidence details, details.source-fold .meta, details.source-fold .prose")'))
         self.js('''const search=document.getElementById('search'); search.value='NO_MATCH_虛構';
 search.dispatchEvent(new Event('input')); const target=document.getElementById('s2');
 const details=document.createElement('details'); target.before(details); details.append(target);

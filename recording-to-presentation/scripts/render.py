@@ -18,6 +18,11 @@ KINDS_ZH = {'decision': '已決定', 'proposal': '提議', 'rejected': '已否�
             'open': '待釐清', 'action': '行動項目', 'recommendation': '整理者建議', 'context': '背景說明'}
 GENRES = {'meeting': '會議', 'lecture': '講座', 'interview': '訪談',
           'brainstorm': '腦力激盪', 'conversation': '對話', 'mixed': '混合'}
+MINUTE_FIELDS = ('會議名稱', '日期', '時間', '地點', '主持人', '記錄人', '出席', '缺席')
+EXCERPT_ROLES = {'key': '關鍵發言', 'earlier': '前段說法', 'clarification': '後段澄清', 'gap': '辨識缺口'}
+MINUTE_GROUPS = {'decisions': ('決議事項', {'decision', 'rejected'}),
+                 'proposals': ('會中建議', {'proposal'}), 'open': ('待確認事項', {'open'}),
+                 'actions': ('行動項目', {'action'}), 'next': ('下次會議安排', {'context', 'decision'})}
 
 
 def read_doc(path):
@@ -62,6 +67,8 @@ def refs(obj, key, where, targets, required=False):
 def validate(transcript, review):
     field(transcript, 'title', str, 'transcript')
     field(review, 'title', str, 'review')
+    if 'deck_title' in review:
+        field(review, 'deck_title', str, 'review')
     segments = index(field(transcript, 'segments', list, 'transcript'), 'segments')
     claims = index(field(review, 'claims', list, 'review'), 'claims')
     for key, seg in segments.items():
@@ -74,12 +81,29 @@ def validate(transcript, review):
                 raise ValueError(f'{where}.{name}: expected finite nonnegative seconds')
         if seg['end'] < seg['start']:
             raise ValueError(f'{where}.end: precedes start')
+    positions = {ref: i for i, ref in enumerate(segments)}
     for key, claim in claims.items():
         where = f'claims[{key!r}]'
         field(claim, 'text', str, where)
         if field(claim, 'kind', str, where) not in KINDS:
             raise ValueError(f'{where}.kind: unknown claim kind')
         refs(claim, 'refs', where, segments, required=True)
+        if 'excerpts' in claim:
+            last = -1
+            for part in field(claim, 'excerpts', list, where):
+                if not isinstance(part, dict) or set(part) != {'role', 'refs'}:
+                    raise ValueError(f'{where}.excerpts: expected role and refs only')
+                role = field(part, 'role', str, where)
+                if role not in EXCERPT_ROLES:
+                    raise ValueError(f'{where}.excerpts: unknown role')
+                refs(part, 'refs', where, set(claim['refs']), required=True)
+                keys = part['refs']
+                pos = [positions[k] for k in keys]
+                if pos[0] <= last or pos != list(range(pos[0], pos[0]+len(pos))):
+                    raise ValueError(f'{where}.excerpts: expected disjoint ordered continuous rows')
+                if any(segments[k]['speaker'].startswith('系統註記') != (role == 'gap') for k in keys):
+                    raise ValueError(f'{where}.excerpts: system annotations must be separate from speech')
+                last = pos[-1]
         for name in ('owner', 'due'):
             if claim.get(name) is not None:
                 field(claim, name, str, where)
@@ -107,6 +131,22 @@ def validate(transcript, review):
                 refs(paragraph, 'claims', location, claims, required=True)
 
         paragraphs(reading, 'overview', 'reading')
+        if 'minutes' in reading:
+            minutes = field(reading, 'minutes', dict, 'reading')
+            if reading['genre'] != 'meeting' or set(minutes) != {'header', *MINUTE_GROUPS}:
+                raise ValueError('reading.minutes: expected meeting with header and all follow-up groups')
+            for label, item in field(minutes, 'header', dict, 'minutes').items():
+                if label not in MINUTE_FIELDS or not isinstance(item, dict):
+                    raise ValueError('minutes.header: unknown field or invalid entry')
+                if set(item) == {'user'} and field(item, 'user', str, label).strip():
+                    continue
+                if (set(item) != {'claim'} or field(item, 'claim', str, label) not in claims
+                        or claims[item['claim']]['kind'] != 'context'):
+                    raise ValueError(f'minutes.header.{label}: expected user value or context claim')
+            for group, (_, kinds) in MINUTE_GROUPS.items():
+                refs(minutes, group, 'minutes', claims)
+                if any(claims[k]['kind'] not in kinds for k in minutes[group]):
+                    raise ValueError(f'minutes.{group}: incompatible claim kind')
         sections = index(field(reading, 'sections', list, 'reading'), 'reading.sections')
         if not sections:
             raise ValueError('reading.sections: at least one section is required')
@@ -153,7 +193,7 @@ def signature(text):
     return base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
 
 
-def page(view, title, body, css, js, views, standalone=False):
+def page(view, title, body, css, js, views, standalone=False, labels=LABELS):
     # Hash exactly the inline bytes, including escaping HTML's script end delimiter.
     js = re.sub(r'</script', r'<\\/script', js, flags=re.I)
     policy = ("default-src 'none'; base-uri 'none'; form-action 'none'; media-src blob:; "
@@ -161,13 +201,18 @@ def page(view, title, body, css, js, views, standalone=False):
               (f"script-src 'sha256-{signature(js)}'" if js else "script-src 'none'"))
     nav = ' '.join(f'<a href="{("#" + v) if standalone else (v + ".html")}"' +
                    (' aria-current="page"' if v == view else '') +
-                   f'>{LABELS[v]}</a>' for v in views)
+                   f'>{escape(labels[v])}</a>' for v in views)
+    eyebrow = labels[view]
+    if standalone and labels['reading'] == '會議結果':
+        eyebrow = '整理標題' if title.startswith('整理標題｜') else ''
+        title = title.removeprefix('整理標題｜')
+    kicker = f'<p class="eyebrow">{escape(eyebrow)}</p>' if eyebrow else ''
     code = f'<script>{js}</script>' if js else ''
     return f'''<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{policy}">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · {LABELS[view]}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · {escape(labels[view])}</title>
 <style>{css}</style></head><body class="{view}"><header><div class="mast"><b>錄音閱讀稿</b>
-<nav aria-label="文件導覽">{nav}</nav></div></header><main><p class="eyebrow">{LABELS[view]}</p>
+<nav aria-label="文件導覽">{nav}</nav></div></header><main>{kicker}
 <h1>{escape(title)}</h1>{body}</main>{code}</body></html>
 '''
 
@@ -190,9 +235,34 @@ def transcript_pages(segments):
     return controls + ''.join(rows), '\n\n'.join(lines)
 
 
-def claim_pair(claim, segments, link_transcript, standalone=False):
+def excerpt_sources(claim, segments, positions):
+    def time_link(keys):
+        start = stamp(segments[keys[0]]['start'])
+        end = stamp(max(segments[k]['end'] for k in keys))
+        return f'<a href="#{fragment(keys[0])}">{start}–{end}</a>'
+
+    parts, selected = [], set()
+    for part in claim['excerpts']:
+        keys = part['refs']; selected.update(keys)
+        gap = part['role'] == 'gap'
+        label = '系統註記，非發言' if gap else '自動逐字稿，未人工核實'
+        words = ' '.join(segments[k]['text'] for k in keys)
+        parts.append(f'<div class="key-excerpt"><b>{EXCERPT_ROLES[part["role"]]}</b> · {time_link(keys)}'
+                     f'<br><small>{label}</small><p>{escape(words)}</p></div>')
+    runs = []
+    for k in sorted(set(claim['refs']) - selected, key=positions.__getitem__):
+        if not runs or positions[k] != positions[runs[-1][-1]] + 1:
+            runs.append([])
+        runs[-1].append(k)
+    context = ('<div class="sources">其他引用：' + ' · '.join(map(time_link, runs)) + '</div>') if runs else ''
+    return ''.join(parts) + context
+
+
+def claim_pair(claim, segments, link_transcript, standalone=False, minute_action=False, fold_sources=True, positions=None):
     kind, text = KINDS_ZH[claim['kind']], claim['text']
     meta = [(label, claim[k]) for k, label in (('owner', '負責人'), ('due', '期限')) if claim.get(k) is not None]
+    if minute_action:
+        meta = [('負責人', claim.get('owner') or '未指定'), ('期限', claim.get('due') or '未訂')]
     links, md_links = [], []
     for ref in claim['refs']:
         time = stamp(segments[ref]['start'])
@@ -205,8 +275,13 @@ def claim_pair(claim, segments, link_transcript, standalone=False):
         links.append(f'<a href="{url}">{escape(label)}</a>')
         md_links.append(f'[{md(ref)} · {time}]({url})')
     metadata = ''.join(f'<span><b>{k}:</b> {escape(v)}</span>' for k, v in meta)
+    sources = f'<div class="sources">來源：{" · ".join(links)}</div>'
+    if standalone and claim.get('excerpts'):
+        sources = excerpt_sources(claim, segments, positions)
+    if fold_sources:
+        sources = f'<details class="source-fold"><summary>查看來源</summary>{sources}</details>'
     html = (f'<article class="claim"><small class="kind">{kind}</small><p class="prose">{escape(text)}</p>'
-            f'<div class="meta">{metadata}</div><div class="sources">來源：{" · ".join(links)}</div></article>')
+            f'<div class="meta">{metadata}</div>{sources}</article>')
     extras = ''.join(f'  \n  **{k}:** {md(v)}' for k, v in meta)
     return html, f'- **{kind}：** {md(text)}{extras}  \n  來源：' + ', '.join(md_links)
 
@@ -216,11 +291,11 @@ def slide_pages(slides, selection):
     for i, slide in enumerate(slides, 1):
         items, bullets = selection(slide['claims'])
         title = slide['title']
-        panels = ''.join(f'<details><summary>{label}</summary><p class="prose">{escape(slide[k])}</p></details>'
-                         for k, label in [('notes', '講者備註'), ('rd', '研發備註')])
+        notes = [(label, slide[k]) for k, label in [('notes', '講者備註'), ('rd', '研發備註')] if slide[k].strip()]
+        panels = ''.join(f'<details><summary>{label}</summary><p class="prose">{escape(text)}</p></details>' for label, text in notes)
         cards.append(f'<section class="slide" id="slide-{i}" tabindex="-1"><small>第 {i} 頁</small>'
                      f'<h2>{escape(title)}</h2>{items}{panels}</section>')
-        outline.append(f'## {i}. {md(title)}\n\n{bullets}\n\n**講者備註：** {md(slide["notes"])}\n\n**研發備註：** {md(slide["rd"])}')
+        outline.append(f'## {i}. {md(title)}\n\n{bullets}' + ''.join(f'\n\n**{label}：** {md(text)}' for label, text in notes))
     bar = '''<div id="deck-tools" class="bar" hidden><button id="deck-mode" aria-pressed="false">開始逐頁播放</button>
 <button id="prev" aria-label="上一頁" hidden>← 上一頁</button>
 <span id="counter" role="status"></span><button id="next" aria-label="下一頁" hidden>下一頁 →</button>
@@ -228,7 +303,7 @@ def slide_pages(slides, selection):
     return (bar + ''.join(cards), '\n\n---\n\n'.join(outline)) if cards else ('<p>未選取簡報內容。</p>', '未選取簡報內容。')
 
 
-def reading_pages(reading, selection):
+def reading_pages(reading, selection, standalone=False):
     if reading is None:
         return '<p>舊格式：未提供整理正文</p>', '舊格式：未提供整理正文'
     genre, audience = GENRES[reading['genre']], reading['audience']
@@ -238,17 +313,54 @@ def reading_pages(reading, selection):
 
     def paragraphs(values):
         for paragraph in values:
-            evidence, evidence_md = selection(paragraph['claims'])
+            evidence, evidence_md = selection(paragraph['claims'], fold_sources=False)
             html.append(f'<div class="reading-paragraph"><p class="prose">{escape(paragraph["text"])}</p>'
                         f'<details class="evidence"><summary>查看依據</summary>{evidence}</details></div>')
             markdown.append(md(paragraph['text']) + '\n\n依據：\n\n' + evidence_md)
 
-    paragraphs(reading['overview'])
+    minutes = reading.get('minutes')
+    def heading(title):
+        html.append('<h3>' + escape(title) + '</h3>')
+        markdown.append('## ' + md(title))
+
+    if minutes is not None:
+        meta_html, meta_md = html, markdown
+        html, markdown = [], []
+        if not standalone:
+            heading('會議結果')
+        paragraphs(reading['overview'])
+        html.extend(meta_html); markdown.extend(meta_md)
+    else:
+        paragraphs(reading['overview'])
+    if minutes is not None and minutes['header']:
+        heading('會議基本資料')
+        for label in MINUTE_FIELDS:
+            item = minutes['header'].get(label)
+            if item is None:
+                continue
+            if 'user' in item:
+                value = item['user'] + '（使用者提供，非錄音依據）'
+                html.append(f'<p><b>{label}：</b>{escape(value)}</p>'); markdown.append(label + '：' + md(value))
+            else:
+                h, m = selection([item['claim']]); html.append(f'<p><b>{label}：</b></p>' + h); markdown.append(label + '：\n\n' + m)
+
     for section in reading['sections']:
         html.append(f'<section class="reading-section" id="reading-section-{section["id"]}"><h3>{escape(section["title"])}</h3>')
         markdown.append('## ' + md(section['title']))
         paragraphs(section['paragraphs'])
         html.append('</section>')
+    if minutes is not None:
+        unknown = []
+        for key, (title, _) in MINUTE_GROUPS.items():
+            if minutes[key]:
+                heading(title)
+                h, m = selection(minutes[key], minute_action=(key == 'actions'))
+                html.append(h); markdown.append(m)
+            else:
+                unknown.append({'decisions':'正式決議', 'actions':'已承接的工作'}.get(key, title))
+        if unknown:
+            note = '錄音未確認：' + '、'.join(unknown) + '。'
+            html.append('<p>' + note + '</p>'); markdown.append(note)
     return ''.join(html), '\n\n'.join(markdown)
 
 
@@ -263,13 +375,24 @@ def documents(t, r, only=None, layout='standalone'):
     if only is not None and only not in (*VIEWS, 'reading'):
         raise ValueError(f'unknown view: {only!r}')
     segments, claims = validate(t, r)
+    positions = {ref: i for i, ref in enumerate(segments)}
     if only == 'reading' and 'reading' not in r:
         raise ValueError('reading selection requires review.reading')
     standalone = only is None and layout == 'standalone'
     views = ('reading', 'summary', 'slides', 'transcript') if standalone else (VIEWS if only is None else (only,))
+    meeting = standalone and 'minutes' in r.get('reading', {})
+    labels = dict(LABELS, slides=r.get('deck_title', '').strip() or LABELS['slides'])
+    if meeting:
+        labels.update(reading='會議結果', summary='重點與依據')
+    summary = r['summary']
+    if meeting:
+        covered = {k for paragraph in r['reading']['overview'] for k in paragraph['claims']}
+        summary = [k for k in summary if k not in covered]
+        if not summary:
+            views = tuple(v for v in views if v != 'summary')
 
-    def selection(keys):
-        pairs = [claim_pair(claims[k], segments, 'transcript' in views, standalone) for k in keys]
+    def selection(keys, minute_action=False, fold_sources=True):
+        pairs = [claim_pair(claims[k], segments, 'transcript' in views, standalone, minute_action, fold_sources, positions) for k in keys]
         return ''.join(html for html, _ in pairs), '\n\n'.join(markdown for _, markdown in pairs)
 
     css = (ASSETS / 'folio.css').read_text(encoding='utf-8')
@@ -278,22 +401,22 @@ def documents(t, r, only=None, layout='standalone'):
         if view == 'transcript':
             html, markdown = transcript_pages(segments)
         elif view == 'summary':
-            html, markdown = (selection(r['summary']) if r['summary'] else
+            html, markdown = (selection(summary) if summary else
                               ('<p>未選取摘要內容。</p>', '未選取摘要內容。'))
         elif view == 'reading':
-            html, markdown = reading_pages(r.get('reading'), selection)
+            html, markdown = reading_pages(r.get('reading'), selection, standalone)
         else:
             html, markdown = slide_pages(r['slides'], selection)
         js = (ASSETS / (view + '.js')).read_text(encoding='utf-8') if view in ('slides', 'transcript') else ''
         if standalone:
-            sections.append(f'<section class="document-section {view}-content" id="{view}" tabindex="-1"><h2>{LABELS[view]}</h2>{html}</section>')
+            sections.append(f'<section class="document-section {view}-content" id="{view}" tabindex="-1"><h2>{escape(labels[view])}</h2>{html}</section>')
             scripts.append(js)
         else:
             title = (t if view == 'transcript' else r)['title']
-            output[view + '.md'] = f'# {md(title)} — {LABELS[view]}\n\n{markdown}\n'
-            output[view + '.html'] = page(view, title, html, css, js, views)
+            output[view + '.md'] = f'# {md(title)} — {md(labels[view])}\n\n{markdown}\n'
+            output[view + '.html'] = page(view, title, html, css, js, views, labels=labels)
     if standalone:
-        output['review.html'] = page('review', r['title'], ''.join(sections), css, '\n'.join(scripts), views, True)
+        output['review.html'] = page('review', r['title'], ''.join(sections), css, '\n'.join(scripts), views, True, labels)
     return output
 
 
