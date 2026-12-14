@@ -15,9 +15,9 @@ def problem(text, seconds):
     if not compact:
         return 'empty'
     if re.search(r'(.{1,48})\1{4,}', compact) or re.search(r'(.{4,48})\1{3,}', compact):
-        return 'loop'
+        return 'repetition'
     if len(compact) > max(24, 20 * seconds):
-        return 'density'
+        return 'low_confidence'
     return None
 
 
@@ -42,9 +42,15 @@ def ranges(flags, size):
     return result
 
 
+def capped(steps, limit, last, eos):
+    stops = eos if isinstance(eos, (list, tuple)) else (eos,)
+    return steps >= limit and last not in stops
+
+
 def recognize(a, b, infer, retry=False):
-    text = ' '.join(infer(a, b, retry).split())
-    reason = problem(text, (b-a)/RATE)
+    value = infer(a, b, retry)
+    text = ' '.join((value or '').split())
+    reason = 'token_limit' if value is None else problem(text, (b-a)/RATE)
     if reason and not retry:
         mid = (a+b)//2
         parts = [(a, mid), (mid, b)] if b-a >= 4*RATE else [(a, b)]
@@ -77,8 +83,23 @@ def render(rows):
             'meeting.json': json.dumps(doc, ensure_ascii=False, allow_nan=False)}
 
 
+def flag_runs(rows, audit):
+    from itertools import groupby
+    windows = {(w['start'], w['end']): w for w in audit if w['status'] == 'speech'}
+    kept = []
+    for _, group in groupby(rows, key=lambda row: row['text'].strip().casefold()):
+        run = list(group)
+        if len(run) < 4:
+            kept.extend(run)
+        else:
+            for row in run:
+                windows[row['start'], row['end']]['status'] = 'repetition'
+    return kept
+
+
 def validate(rows, audit, seconds):
     last = 0
+    unresolved = False
     speech = []
     for window in audit:
         a, b = window['start'], window['end']
@@ -87,9 +108,11 @@ def validate(rows, audit, seconds):
         last = b
         if window['status'] == 'speech':
             speech.append((a, b))
+        elif window['status'] in ('empty', 'token_limit', 'repetition', 'low_confidence'):
+            unresolved = True
         elif window['status'] != 'vad_skip':
-            raise ValueError('unresolved audio; inspect audit')
-    if last != seconds or not rows or speech != [(x['start'], x['end']) for x in rows]:
+            raise ValueError('unknown audit status')
+    if last != seconds or speech != [(x['start'], x['end']) for x in rows]:
         raise ValueError('speech coverage mismatch')
     recent = []
     for x in rows:
@@ -98,6 +121,14 @@ def validate(rows, audit, seconds):
         recent.append(x['text'].strip().casefold())
         if len(recent) >= 4 and len(set(recent[-4:])) == 1:
             raise ValueError('repeated cues')
+    if not rows:
+        return 'FAILED'
+    return 'REVIEW_REQUIRED' if unresolved else 'PASS'
+
+
+def require_pass(quality):
+    if quality != 'PASS':
+        raise ValueError(quality + ': inspect audit before use')
 
 
 def digest(data):
@@ -107,27 +138,36 @@ def digest(data):
 def publish(out, rows, checks, seconds):
     out.mkdir(exist_ok=False)
     hashes = {}
-    manifest = dict(seconds=seconds, windows=checks, estimated=True, hashes=hashes)
+    manifest = dict(seconds=seconds, windows=checks, estimated=True, hashes=hashes, quality='FAILED')
     try:
-        validate(rows, checks, seconds)
+        quality = validate(rows, checks, seconds)
+        if not rows:
+            require_pass(quality)
         for name, text in render(rows).items():
             data = text.encode()
             with (out/name).open('xb') as f:
                 f.write(data)
             hashes[name] = digest(data)
+        manifest['quality'] = quality
     finally:
         with (out/'meeting-audit.json').open('x', encoding='utf8') as f:
             json.dump(manifest, f, allow_nan=False)
+    require_pass(quality)
 
 
 def verify(out):
     audit = json.loads((out/'meeting-audit.json').read_bytes())
+    if audit['quality'] == 'FAILED':
+        require_pass('FAILED')
     rows = json.loads((out/'meeting.json').read_bytes())['segments']
-    validate(rows, audit['windows'], audit['seconds'])
+    quality = validate(rows, audit['windows'], audit['seconds'])
+    if quality != audit['quality']:
+        raise ValueError('inconsistent quality')
     for name, text in render(rows).items():
         data = (out/name).read_bytes()
         if data != text.encode() or digest(data) != audit['hashes'][name]:
             raise ValueError('inconsistent output')
+    require_pass(quality)
     print('Verified cues:', len(rows))
 
 
@@ -163,13 +203,22 @@ def transcribe(audio, model_dir):
         batch = proc.apply_transcription_request(audio[a:b], language='zh', transcript_mode='verbatim')
         batch = batch.to(model.device, dtype=model.dtype)
         cap = max(40, int((b-a)/RATE*18)+24)
+        # Count decoding steps without retaining scores or counting prompt tokens.
+        steps = 0
+
+        def count_step(input_ids, scores):
+            nonlocal steps
+            steps += 1
+            return scores
+
         with torch.inference_mode():
             result = model.generate(**batch, return_alignment_logits=True, do_sample=False,
-                                    max_new_tokens=cap, repetition_penalty=1.12 if retry else 1.04)
+                                    logits_processor=[count_step], max_new_tokens=cap,
+                                    repetition_penalty=1.12 if retry else 1.04)
         sequence = result.sequences
         # Reject possible cap exhaustion rather than accepting a truncated cue.
-        if sequence.shape[-1] >= cap and sequence[0, -1].item() != model.generation_config.eos_token_id:
-            return ''
+        if capped(steps, cap, sequence[0, -1].item(), model.generation_config.eos_token_id):
+            return None
         return converter.convert(proc.decode(sequence, skip_special_tokens=True)[0])
 
     rows, audit = [], []
@@ -183,7 +232,7 @@ def transcribe(audio, model_dir):
         pos = b
     if pos < len(audio):
         audit.append(dict(start=pos/RATE, end=len(audio)/RATE, status='vad_skip'))
-    return rows, audit
+    return flag_runs(rows, audit), audit
 
 
 if __name__ == '__main__':
