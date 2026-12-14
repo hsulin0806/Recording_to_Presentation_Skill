@@ -1,4 +1,4 @@
-"""Optional offline Mandarin ASR. Timings are estimates; no speaker inference."""
+"""Offline Faster-Whisper Medium with VAD, speaker clusters and review gates."""
 import argparse
 import hashlib
 import json
@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 
 RATE = 16000
-FRAME = 480
 
 
 def problem(text, seconds):
@@ -21,36 +20,33 @@ def problem(text, seconds):
     return None
 
 
-def ranges(flags, size):
-    """Pad voiced frames by 240 ms, merge nearby turns and bound inference."""
-    groups = []
-    for i, voiced in enumerate(flags):
-        if not voiced:
-            continue
-        left, right = max(0, (i - 8) * FRAME), min(size, (i + 9) * FRAME)
-        if groups and left <= groups[-1][1]:
-            groups[-1][1] = right
-        else:
-            groups.append([left, right])
-    result = []
-    for start, end in groups:
-        while end - start > 15 * RATE:
-            stop = start + 12 * RATE
-            result.append((start, stop))
-            start = stop
-        result.append((start, end))
-    return result
+def intervals(regions, size):
+    parts = []
+    for region in regions:
+        a, b = int(region['start']), min(size, int(region['end']))
+        while b-a > 15*RATE:
+            parts.append((a, a+12*RATE))
+            a += 12*RATE
+        if a < b:
+            parts.append((a, b))
+    return parts
 
 
-def capped(steps, limit, last, eos):
-    stops = eos if isinstance(eos, (list, tuple)) else (eos,)
-    return steps >= limit and last not in stops
+def speaker(a, b, turns):
+    labels = list(dict.fromkeys(sid for _, _, sid in turns))
+    active = [(x, y, sid) for x, y, sid in turns if x < b and y > a]
+    ids = {sid for _, _, sid in active}
+    if len(ids) == 1:
+        return f'Speaker {labels.index(next(iter(ids)))+1}'
+    if len({sid for x, y, sid in active if x <= a and y >= b}) > 1:
+        return 'overlap'
+    return 'unknown'
 
 
 def recognize(a, b, infer, retry=False):
     value = infer(a, b, retry)
     text = ' '.join((value or '').split())
-    reason = 'token_limit' if value is None else problem(text, (b-a)/RATE)
+    reason = problem(text, (b-a)/RATE)
     if reason and not retry:
         mid = (a+b)//2
         parts = [(a, mid), (mid, b)] if b-a >= 4*RATE else [(a, b)]
@@ -108,7 +104,7 @@ def validate(rows, audit, seconds):
         last = b
         if window['status'] == 'speech':
             speech.append((a, b))
-        elif window['status'] in ('empty', 'token_limit', 'repetition', 'low_confidence'):
+        elif window['status'] in ('empty', 'repetition', 'low_confidence'):
             unresolved = True
         elif window['status'] != 'vad_skip':
             raise ValueError('unknown audit status')
@@ -171,79 +167,91 @@ def verify(out):
     print('Verified cues:', len(rows))
 
 
-def decode(path):
-    import av
+def normalize(samples):
     import numpy as np
-    fmt = {'.wav': 'wav', '.m4a': 'mov', '.mp3': 'mp3'}[path.suffix.lower()]
-    res = av.AudioResampler(format='s16', layout='mono', rate=RATE)
-    parts = []
-    with path.open('rb') as stream, av.open(stream, format=fmt, options={'protocol_whitelist': 'file'}) as src:
-        for frame in src.decode(audio=0):
-            parts.extend(y.to_ndarray().reshape(-1) for y in res.resample(frame))
-        parts.extend(y.to_ndarray().reshape(-1) for y in res.resample(None))
-    return np.concatenate(parts).astype(np.float32)/32768
+    if not samples.size or not np.isfinite(samples).all():
+        raise ValueError('invalid samples')
+    peak = float(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(samples**2)))
+    gain = min(5.0, 0.97/max(peak, 1e-6), 0.06/max(rms, 1e-6))
+    return (samples * gain).astype(np.float32)
 
 
-def transcribe(audio, model_dir):
-    os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-    import torch
-    import webrtcvad
-    from opencc import OpenCC
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-    torch.set_num_threads(4)
-    converter = OpenCC('s2tw')
-    vad = webrtcvad.Vad(2)
-    pcm = (audio*32768).astype('<i2').tobytes()
-    flags = [vad.is_speech(pcm[i:i+960].ljust(960, b'\0'), RATE) for i in range(0, len(pcm), 960)]
-    opts = dict(local_files_only=True, trust_remote_code=False)
-    proc = AutoProcessor.from_pretrained(str(model_dir), **opts)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(str(model_dir), dtype=torch.float32, **opts).eval()
+def diarize(samples, segmentation, embedding, threads):
+    import sherpa_onnx as so
+    config = so.OfflineSpeakerDiarizationConfig(
+        segmentation=so.OfflineSpeakerSegmentationModelConfig(
+            pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(segmentation)),
+            num_threads=threads, provider='cpu'),
+        embedding=so.SpeakerEmbeddingExtractorConfig(model=str(embedding), num_threads=threads,
+                                                     provider='cpu'),
+        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.5))
+    if not config.validate():
+        raise ValueError('invalid local diarization model configuration')
+    diarizer = so.OfflineSpeakerDiarization(config)
+    if diarizer.sample_rate != 16000:
+        raise ValueError('use a segmentation model for 16 kHz audio')
+    return [(t.start, t.end, t.speaker) for t in diarizer.process(samples).sort_by_start_time()]
+
+
+def run(audio, models, out, threads=4, language='zh'):
+    os.environ.update(HF_HUB_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1')
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    if language == 'zh':
+        from opencc import OpenCC
+        convert = OpenCC('s2tw').convert
+    else:
+        convert = str
+    if out.exists() or audio.suffix.lower() not in ('.wav', '.m4a', '.mp3'):
+        raise ValueError('use local audio and a new output directory')
+    with audio.open('rb') as stream:
+        samples = normalize(decode_audio(stream, sampling_rate=RATE))
+    options = VadOptions(min_silence_duration_ms=500, min_speech_duration_ms=200,
+                         max_speech_duration_s=14, speech_pad_ms=240)
+    regions = get_speech_timestamps(samples, options)
+    segmentation = models/'sherpa-onnx-pyannote-segmentation-3-0'/'model.onnx'
+    embedding = models/'nemo_en_titanet_small.onnx'
+    turns = diarize(samples, segmentation, embedding, threads) if regions else []
+    engine = WhisperModel(str(models/'medium'), device='cpu', compute_type='int8',
+                          cpu_threads=threads, local_files_only=True)
 
     def infer(a, b, retry):
-        batch = proc.apply_transcription_request(audio[a:b], language='zh', transcript_mode='verbatim')
-        batch = batch.to(model.device, dtype=model.dtype)
-        cap = max(40, int((b-a)/RATE*18)+24)
-        # Count decoding steps without retaining scores or counting prompt tokens.
-        steps = 0
-
-        def count_step(input_ids, scores):
-            nonlocal steps
-            steps += 1
-            return scores
-
-        with torch.inference_mode():
-            result = model.generate(**batch, return_alignment_logits=True, do_sample=False,
-                                    logits_processor=[count_step], max_new_tokens=cap,
-                                    repetition_penalty=1.12 if retry else 1.04)
-        sequence = result.sequences
-        # Reject possible cap exhaustion rather than accepting a truncated cue.
-        if capped(steps, cap, sequence[0, -1].item(), model.generation_config.eos_token_id):
-            return None
-        return converter.convert(proc.decode(sequence, skip_special_tokens=True)[0])
+        segments, _ = engine.transcribe(samples[a:b], language=language, beam_size=5 if retry else 3,
+                                        vad_filter=False, temperature=0.0, condition_on_previous_text=False,
+                                        repetition_penalty=1.12 if retry else 1.0, word_timestamps=False)
+        return convert(' '.join(s.text.strip() for s in segments))
 
     rows, audit = [], []
     pos = 0
-    for a, b in ranges(flags, len(audio)):
+    for a, b in intervals(regions, len(samples)):
         if a > pos:
             audit.append(dict(start=pos/RATE, end=a/RATE, status='vad_skip'))
         group, checks = recognize(a, b, infer)
+        for row in group:
+            row['speaker'] = speaker(row['start'], row['end'], turns)
         rows.extend(group)
         audit.extend(checks)
         pos = b
-    if pos < len(audio):
-        audit.append(dict(start=pos/RATE, end=len(audio)/RATE, status='vad_skip'))
-    return flag_runs(rows, audit), audit
+    if pos < len(samples):
+        audit.append(dict(start=pos/RATE, end=len(samples)/RATE, status='vad_skip'))
+    publish(out, flag_runs(rows, audit), audit, len(samples)/RATE)
+    verify(out)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('audio', type=Path)
-    parser.add_argument('model', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--audio', type=Path)
+    parser.add_argument('--models', type=Path)
+    parser.add_argument('--language', default='zh')
+    parser.add_argument('--threads', type=int, default=4)
+    parser.add_argument('--verify', action='store_true')
     args = parser.parse_args()
-    if not args.model.is_dir() or not args.audio.is_file() or args.output.exists():
-        parser.error('supply local audio, local model directory and a new output directory')
-    samples = decode(args.audio)
-    cues, windows = transcribe(samples, args.model)
-    publish(args.output, cues, windows, len(samples)/RATE)
-    verify(args.output)
+    if args.verify:
+        verify(args.output)
+    elif not args.audio or not args.models or not args.models.is_dir() or args.threads < 1:
+        parser.error('specify --audio and --models and a positive thread count')
+    else:
+        run(args.audio, args.models, args.output, args.threads, args.language)

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'recording-to-presentation' / 'scripts'))
-import cohere_local as asr
+import whisper_quality as asr
 sys.path.pop(0)
 
 
@@ -25,13 +25,20 @@ class Quality(unittest.TestCase):
         self.assertFalse(rows)
         self.assertTrue(all(x['status'] == 'empty' for x in audit))
 
-    def test_voice_ranges(self):
-        self.assertEqual(asr.ranges([False]*100, 48000), [])
-        self.assertEqual(asr.ranges([True]*10, 4800), [(0, 4800)])
-        pairs = asr.ranges([True]*950, 456000)
-        self.assertEqual(pairs[-1][1], 456000)
-        self.assertTrue(all(a < b and b-a <= 240000 for a,b in pairs))
-        self.assertTrue(all(x[1] == y[0] for x,y in zip(pairs,pairs[1:])))
+    def test_intervals(self):
+        parts = asr.intervals([{'start': 16000, 'end': 516000}], 520000)
+        self.assertEqual(parts[0][0], 16000)
+        self.assertEqual(parts[-1][1], 516000)
+        self.assertTrue(all(0 < b-a <= 240000 for a,b in parts))
+        self.assertTrue(all(x[1] == y[0] for x,y in zip(parts,parts[1:])))
+        self.assertEqual(asr.intervals([], 16000), [])
+
+    def test_speakers(self):
+        turns = [(0, 2, 3), (1, 3, 8), (4, 6, 3)]
+        self.assertEqual(asr.speaker(0, 1, turns), 'Speaker 1')
+        self.assertEqual(asr.speaker(1, 2, turns), 'overlap')
+        self.assertEqual(asr.speaker(0, 3, turns), 'unknown')
+        self.assertEqual(asr.speaker(4, 6, turns), 'Speaker 1')
 
     def test_partial_is_saved_but_not_accepted(self):
         import json
@@ -51,11 +58,8 @@ class Quality(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent'):
                 asr.verify(p)
 
-    def test_cap_and_empty_are_distinct(self):
-        self.assertTrue(asr.capped(40, 40, 7, [1, 2]))
-        self.assertFalse(asr.capped(40, 40, 2, [1, 2]))
-        self.assertFalse(asr.capped(39, 40, 7, 1))
-        for value, status in [(None, 'token_limit'), ('', 'empty'), ('確認'*15, 'repetition')]:
+    def test_empty_and_repetition(self):
+        for value, status in [('', 'empty'), ('確認'*15, 'repetition')]:
             rows, checks = asr.recognize(0, 48000, lambda *_: value)
             self.assertFalse(rows)
             self.assertEqual(checks[0]['status'], status)
@@ -66,7 +70,7 @@ class Quality(unittest.TestCase):
         with TemporaryDirectory() as d:
             p = Path(d) / 'failed'
             with self.assertRaisesRegex(ValueError, 'FAILED'):
-                asr.publish(p, [], [dict(start=0, end=2, status='token_limit')], 2)
+                asr.publish(p, [], [dict(start=0, end=2, status='empty')], 2)
             self.assertFalse((p/'meeting.json').exists())
             self.assertEqual(json.loads((p/'meeting-audit.json').read_bytes())['quality'], 'FAILED')
 
@@ -92,7 +96,7 @@ class Quality(unittest.TestCase):
             (p/'meeting.srt').write_bytes(b'corrupt')
             with self.assertRaises(ValueError):
                 asr.verify(p)
-            audit[-1]['status'] = 'loop'
+            audit[-1]['status'] = 'unknown'
             with self.assertRaises(ValueError):
                 asr.publish(Path(d)/'bad', rows, audit, 6)
 

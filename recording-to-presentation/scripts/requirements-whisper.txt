@@ -1,0 +1,5 @@
+faster-whisper==1.2.1
+sherpa-onnx==1.12.39
+av==15.1.0
+opencc-python-reimplemented==0.1.7
+numpy>=1.26,<3
