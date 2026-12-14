@@ -1,5 +1,7 @@
 # Recording to Presentation｜錄音內容整理與呈現
 
+**v1.4.0 候選版**：新增可選的 [Cohere 本機轉錄與品質檢查](recording-to-presentation/references/cohere.md)，原有 Whisper 路徑不變。尚需設備驗證，非正式發行。
+
 **v1.3.1：會議預設交付會議紀錄；逐頁重點回顧會中討論，不是另擬的上台大綱。** 預設仍交付一份離線 HTML。課程、訪談、腦力激盪及混合型錄音按內容組織，不套用會議模板。
 
 ## 給使用者

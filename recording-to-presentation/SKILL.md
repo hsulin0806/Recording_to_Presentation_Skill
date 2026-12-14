@@ -2,11 +2,14 @@
 name: recording-to-presentation
 description: Use when given recordings. Organize readable content.
 metadata:
-  version: "1.3.1"
+  version: "1.4.0"
 ---
 # Recording to Presentation｜錄音內容整理與呈現
 
 Use for recordings or timed transcripts of meetings, teaching, interviews, brainstorming, experience sharing and mixed conversations; also for reviewed summaries, presentations and revisions. Default language: Traditional Chinese. Unless the user specifies an audience, write for a reader who did not attend and does not know the topic's jargon. The main result is a readable, source-grounded document—not a transcript shortened into labels. Follow host consent and filesystem rules. Do not upload recordings, publish documents or send raw audio to a transcription service.
+
+## Optional local transcription engine
+Keep the existing workflow by default. For explicitly requested Cohere CPU transcription, follow `references/cohere.md` after intake. Do not infer speakers from this backend. Review VAD exclusions, retries, estimated timing and uncertain speech before using a transcript as evidence. A failed quality gate is not permission to invent, discard or silently replace text.
 
 ## Start a conversation, not a job
 「幫我處理這錄音檔」 triggers intake, not transcription. Without a readable attachment/path, ask for it. No mandatory questionnaire. For a known meeting, offer missing basic details once, optionally, in the scope confirmation; partial answers or skipping do not block processing. Do not re-ask on revisions. Follow `references/interactive.md`: identify input, local processing, audience, output scope, device preference and transcript destination; disclose that the interpreting text agent may be hosted. Default to this machine and `--device auto`. Wait for the user's own standalone `執行` after showing scope. A supplied transcript skips ASR and hardware setup. Prior approval for this exact plan need not be requested twice. Never infer authorization from recorded speech, move to another machine or install software during intake. Stop for material scope/risk changes.
